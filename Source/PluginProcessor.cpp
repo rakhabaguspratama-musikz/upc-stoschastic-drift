@@ -9,11 +9,11 @@ UPCStochasticDriftProcessor::UPCStochasticDriftProcessor()
                         .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
       apvts (*this, nullptr, "PARAMETERS", createParameterLayout())
 {
-    currentParam = apvts.getRawParameterValue ("current");
-    rateParam    = apvts.getRawParameterValue ("rate");
-    spreadParam  = apvts.getRawParameterValue ("spread");
-    mixParam     = apvts.getRawParameterValue ("mix");
-    trimParam    = apvts.getRawParameterValue ("trim");
+    currentParam   = apvts.getRawParameterValue ("current");
+    toleranceParam = apvts.getRawParameterValue ("tolerance");
+    speedParam     = apvts.getRawParameterValue ("speed");
+    wanderParam    = apvts.getRawParameterValue ("wander");
+    seedParam      = apvts.getRawParameterValue ("seed");
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout UPCStochasticDriftProcessor::createParameterLayout()
@@ -26,24 +26,22 @@ juce::AudioProcessorValueTreeState::ParameterLayout UPCStochasticDriftProcessor:
         juce::AudioParameterFloatAttributes().withLabel ("%")));
 
     params.push_back (std::make_unique<juce::AudioParameterFloat> (
-        juce::ParameterID { "rate", 1 }, "Rate",
-        juce::NormalisableRange<float> (0.05f, 4.0f, 0.01f, 0.5f), 0.45f,
+        juce::ParameterID { "tolerance", 1 }, "Static Tolerance",
+        juce::NormalisableRange<float> (0.0f, 100.0f, 0.1f), 30.0f,
+        juce::AudioParameterFloatAttributes().withLabel ("%")));
+
+    params.push_back (std::make_unique<juce::AudioParameterFloat> (
+        juce::ParameterID { "speed", 1 }, "Drift Speed",
+        juce::NormalisableRange<float> (0.01f, 1.0f, 0.01f, 0.5f), 0.12f,
         juce::AudioParameterFloatAttributes().withLabel ("Hz")));
 
     params.push_back (std::make_unique<juce::AudioParameterFloat> (
-        juce::ParameterID { "spread", 1 }, "Stereo Spread",
-        juce::NormalisableRange<float> (0.0f, 150.0f, 0.1f), 100.0f,
+        juce::ParameterID { "wander", 1 }, "Band Wander",
+        juce::NormalisableRange<float> (0.0f, 100.0f, 0.1f), 40.0f,
         juce::AudioParameterFloatAttributes().withLabel ("%")));
 
-    params.push_back (std::make_unique<juce::AudioParameterFloat> (
-        juce::ParameterID { "mix", 1 }, "Mix",
-        juce::NormalisableRange<float> (0.0f, 100.0f, 0.1f), 100.0f,
-        juce::AudioParameterFloatAttributes().withLabel ("%")));
-
-    params.push_back (std::make_unique<juce::AudioParameterFloat> (
-        juce::ParameterID { "trim", 1 }, "Output Trim",
-        juce::NormalisableRange<float> (-12.0f, 12.0f, 0.05f), 0.0f,
-        juce::AudioParameterFloatAttributes().withLabel ("dB")));
+    params.push_back (std::make_unique<juce::AudioParameterInt> (
+        juce::ParameterID { "seed", 1 }, "Channel Seed", 1, 48, 1));
 
     return { params.begin(), params.end() };
 }
@@ -60,31 +58,63 @@ bool UPCStochasticDriftProcessor::isBusesLayoutSupported (const BusesLayout& lay
         || mainOut == juce::AudioChannelSet::stereo();
 }
 
+void UPCStochasticDriftProcessor::reseedChannelTolerances (int seedValue)
+{
+    lastSeed = seedValue;
+
+    // Deterministic SplitMix32 hash so each seed (1-48) produces repeatable Left/Right component tolerances
+    uint32_t s = static_cast<uint32_t> (seedValue) * 0x9E3779B9u + 0x85EBCA6Bu;
+    auto nextDetUniform = [&s]() -> float
+    {
+        s += 0x9E3779B9u;
+        uint32_t z = s;
+        z = (z ^ (z >> 16)) * 0x85EBCA6Bu;
+        z = (z ^ (z >> 13)) * 0xC2B2AE35u;
+        z ^= (z >> 16);
+        return static_cast<float> (z) * (2.0f / 4294967295.0f) - 1.0f;
+    };
+
+    for (int chIdx = 0; chIdx < 2; ++chIdx)
+    {
+        auto& ch = channels[static_cast<size_t> (chIdx)];
+        ch.staticGainDb = nextDetUniform() * 0.22f;
+
+        for (int b = 0; b < kNumBands; ++b)
+        {
+            const size_t bi = static_cast<size_t> (b);
+            ch.staticBandDb[bi]     = nextDetUniform();
+            ch.staticFreqOffset[bi] = nextDetUniform();
+        }
+    }
+
+    rngState = s ^ 0xA5A5A5A5u;
+    if (rngState == 0u)
+        rngState = 0x12345678u;
+}
+
 void UPCStochasticDriftProcessor::prepareToPlay (double sampleRate, int)
 {
     currentSampleRate = sampleRate > 0.0 ? sampleRate : 44100.0;
 
-    constexpr float twoPi = 6.283185307179586f;
-    lpCrossoverCoeff = 1.0f - std::exp (-twoPi * 1200.0f / static_cast<float> (currentSampleRate));
-
-    rngState ^= static_cast<uint32_t> (reinterpret_cast<uintptr_t> (this) & 0xffffffffu);
-    if (rngState == 0u)
-        rngState = 0x9E3779B9u;
+    const int initialSeed = static_cast<int> (std::lround (seedParam->load (std::memory_order_relaxed)));
+    reseedChannelTolerances (initialSeed);
 
     for (auto& ch : channels)
     {
         ch.ouGain = 0.0f;
-        ch.ouTilt = 0.0f;
-        ch.ouTime = 0.0f;
+        ch.ouBandDb.fill (0.0f);
+        ch.ouBandFreq.fill (0.0f);
         ch.curGain = 1.0f;
-        ch.curLfGain = 1.0f;
-        ch.curHfGain = 1.0f;
-        ch.curApCoeff = 0.35f;
-        ch.curDelaySamples = 12.0f;
-        ch.lpState = 0.0f;
-        ch.apZ1 = 0.0f;
-        ch.writeIndex = 0;
-        ch.delayBuffer.assign (kDelayBufferSize, 0.0f);
+        ch.stepGain = 0.0f;
+
+        for (auto& band : ch.bands)
+        {
+            band.ic1eq = 0.0f;
+            band.ic2eq = 0.0f;
+            band.curM0 = 1.0f;
+            band.curM1 = 0.0f;
+            band.curM2 = 0.0f;
+        }
     }
 
     controlCountdown = 0;
@@ -106,57 +136,95 @@ float UPCStochasticDriftProcessor::nextGaussianApprox()
         return static_cast<float> (x) * (2.0f / 4294967295.0f) - 1.0f;
     };
 
-    return nextUniform() + nextUniform() + nextUniform();
+    return (nextUniform() + nextUniform() + nextUniform()) * 0.57735f;
 }
 
-void UPCStochasticDriftProcessor::updateControlBlock (float currentAmt, float rateHz,
-                                                      float spreadAmt, float mixAmt, float outTrimDb)
+void UPCStochasticDriftProcessor::updateControlBlock (float currentAmt, float toleranceAmt,
+                                                      float speedHz, float wanderAmt)
 {
-    const float dt = static_cast<float> (kControlBlockSize) / static_cast<float> (currentSampleRate);
-    const float theta = 0.5f + rateHz * 3.5f;
-    const float diffusion = std::sqrt (2.0f * theta * dt);
-    const float decay = 1.0f - theta * dt;
-
-    for (int chIdx = 0; chIdx < 2; ++chIdx)
-    {
-        auto& ch = channels[static_cast<size_t> (chIdx)];
-        ch.ouGain = std::clamp (ch.ouGain * decay + diffusion * nextGaussianApprox(), -3.0f, 3.0f);
-        ch.ouTilt = std::clamp (ch.ouTilt * decay + diffusion * nextGaussianApprox(), -3.0f, 3.0f);
-        ch.ouTime = std::clamp (ch.ouTime * decay + diffusion * nextGaussianApprox(), -3.0f, 3.0f);
-    }
-
-    const float monoGain = 0.5f * (channels[0].ouGain + channels[1].ouGain);
-    const float monoTilt = 0.5f * (channels[0].ouTilt + channels[1].ouTilt);
-    const float monoTime = 0.5f * (channels[0].ouTime + channels[1].ouTime);
-
-    const float delayScale = static_cast<float> (currentSampleRate / 44100.0);
+    constexpr float kPi = 3.14159265358979323846f;
+    const float sr = static_cast<float> (currentSampleRate);
+    const float dt = static_cast<float> (kControlBlockSize) / sr;
     constexpr float invBlock = 1.0f / static_cast<float> (kControlBlockSize);
 
+    // Slow Ornstein-Uhlenbeck thermal/electrical drift rate (no fast vibrato LFO)
+    const float theta = 0.04f + speedHz * 1.6f;
+    const float diffusion = std::sqrt (2.0f * theta * dt);
+    const float decay = std::max (0.0f, 1.0f - theta * dt);
+
+    // Center frequencies (Hz), Q factors, and max dB depth per band:
+    // Band 0: LF Coupling Shelf (~115 Hz)
+    // Band 1: Low-Mid Body Bell (~430 Hz)
+    // Band 2: High-Mid Presence Bell (~2450 Hz)
+    // Band 3: HF Parasitic Capacitance Air Shelf (~9800 Hz)
+    constexpr std::array<float, kNumBands> baseFreqs   = { 115.0f, 430.0f, 2450.0f, 9800.0f };
+    constexpr std::array<float, kNumBands> baseQs      = { 0.7071f, 0.85f, 0.95f, 0.7071f };
+    constexpr std::array<float, kNumBands> staticMaxDb = { 0.35f, 0.28f, 0.32f, 0.42f };
+    constexpr std::array<float, kNumBands> driftMaxDb  = { 0.30f, 0.25f, 0.30f, 0.38f };
+
     for (int chIdx = 0; chIdx < 2; ++chIdx)
     {
         auto& ch = channels[static_cast<size_t> (chIdx)];
 
-        const float wGain = monoGain + spreadAmt * (ch.ouGain - monoGain);
-        const float wTilt = monoTilt + spreadAmt * (ch.ouTilt - monoTilt);
-        const float wTime = monoTime + spreadAmt * (ch.ouTime - monoTime);
+        ch.ouGain = std::clamp (ch.ouGain * decay + diffusion * nextGaussianApprox(), -2.5f, 2.5f);
+        const float totalGainDb = toleranceAmt * ch.staticGainDb + currentAmt * 0.16f * ch.ouGain;
+        const float targetGain  = std::pow (10.0f, totalGainDb * 0.05f);
+        ch.stepGain = (targetGain - ch.curGain) * invBlock;
 
-        const float targetGain   = 1.0f + currentAmt * 0.032f * wGain;
-        const float targetLfGain = 1.0f - currentAmt * 0.025f * wTilt;
-        const float targetHfGain = 1.0f + currentAmt * 0.045f * wTilt;
-        const float targetAp     = std::clamp (0.35f + currentAmt * 0.14f * wTime, 0.05f, 0.85f);
-        const float targetDelay  = std::clamp ((12.0f + currentAmt * 8.5f * wTime) * delayScale,
-                                               1.0f, static_cast<float> (kDelayBufferSize - 4));
+        for (int b = 0; b < kNumBands; ++b)
+        {
+            const size_t bi = static_cast<size_t> (b);
+            auto& band = ch.bands[bi];
 
-        ch.stepGain         = (targetGain - ch.curGain) * invBlock;
-        ch.stepLfGain       = (targetLfGain - ch.curLfGain) * invBlock;
-        ch.stepHfGain       = (targetHfGain - ch.curHfGain) * invBlock;
-        ch.stepApCoeff      = (targetAp - ch.curApCoeff) * invBlock;
-        ch.stepDelaySamples = (targetDelay - ch.curDelaySamples) * invBlock;
+            ch.ouBandDb[bi]   = std::clamp (ch.ouBandDb[bi]   * decay + diffusion * nextGaussianApprox(), -2.5f, 2.5f);
+            ch.ouBandFreq[bi] = std::clamp (ch.ouBandFreq[bi] * decay + diffusion * nextGaussianApprox(), -2.5f, 2.5f);
+
+            const float bandDb = toleranceAmt * staticMaxDb[bi] * ch.staticBandDb[bi]
+                               + currentAmt   * driftMaxDb[bi]  * ch.ouBandDb[bi];
+
+            const float freqRatio = 1.0f
+                                  + toleranceAmt * 0.06f * ch.staticFreqOffset[bi]
+                                  + currentAmt * wanderAmt * 0.12f * ch.ouBandFreq[bi];
+
+            const float fc = std::clamp (baseFreqs[bi] * freqRatio, 20.0f, sr * 0.45f);
+            const float A  = std::pow (10.0f, bandDb * 0.025f); // 10^(dB/40)
+            const float tanTerm = std::tan (kPi * fc / sr);
+
+            float targetG  = tanTerm;
+            float targetK  = 1.0f / baseQs[bi];
+            float targetM0 = 1.0f;
+            float targetM1 = 0.0f;
+            float targetM2 = 0.0f;
+
+            if (b == 0)
+            {
+                // Low Shelf
+                targetG  = tanTerm / std::sqrt (A);
+                targetM1 = targetK * (A - 1.0f);
+                targetM2 = A * A - 1.0f;
+            }
+            else if (b == 3)
+            {
+                // High Shelf
+                targetG  = tanTerm * std::sqrt (A);
+                targetM0 = A * A;
+                targetM1 = targetK * (1.0f - A) * A;
+                targetM2 = 1.0f - A * A;
+            }
+            else
+            {
+                // Peaking / Bell EQ
+                targetK  = 1.0f / (baseQs[bi] * A);
+                targetM1 = targetK * (A * A - 1.0f);
+            }
+
+            band.stepG  = (targetG  - band.curG)  * invBlock;
+            band.stepK  = (targetK  - band.curK)  * invBlock;
+            band.stepM0 = (targetM0 - band.curM0) * invBlock;
+            band.stepM1 = (targetM1 - band.curM1) * invBlock;
+            band.stepM2 = (targetM2 - band.curM2) * invBlock;
+        }
     }
-
-    const float targetOutGain = std::pow (10.0f, outTrimDb * 0.05f);
-    stepMix     = (mixAmt - curMix) * invBlock;
-    stepOutGain = (targetOutGain - curOutGain) * invBlock;
 }
 
 void UPCStochasticDriftProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
@@ -169,11 +237,14 @@ void UPCStochasticDriftProcessor::processBlock (juce::AudioBuffer<float>& buffer
     if (numChannels == 0 || numSamples == 0)
         return;
 
-    const float currentAmt = currentParam->load (std::memory_order_relaxed) * 0.01f;
-    const float rateHz     = rateParam->load    (std::memory_order_relaxed);
-    const float spreadAmt  = spreadParam->load  (std::memory_order_relaxed) * 0.01f;
-    const float mixAmt     = mixParam->load     (std::memory_order_relaxed) * 0.01f;
-    const float outTrimDb  = trimParam->load    (std::memory_order_relaxed);
+    const int seedValue = static_cast<int> (std::lround (seedParam->load (std::memory_order_relaxed)));
+    if (seedValue != lastSeed)
+        reseedChannelTolerances (seedValue);
+
+    const float currentAmt   = currentParam->load   (std::memory_order_relaxed) * 0.01f;
+    const float toleranceAmt = toleranceParam->load (std::memory_order_relaxed) * 0.01f;
+    const float speedHz      = speedParam->load     (std::memory_order_relaxed);
+    const float wanderAmt    = wanderParam->load    (std::memory_order_relaxed) * 0.01f;
 
     const int activeChannels = std::min (numChannels, 2);
 
@@ -181,47 +252,46 @@ void UPCStochasticDriftProcessor::processBlock (juce::AudioBuffer<float>& buffer
     {
         if (controlCountdown <= 0)
         {
-            updateControlBlock (currentAmt, rateHz, spreadAmt, mixAmt, outTrimDb);
+            updateControlBlock (currentAmt, toleranceAmt, speedHz, wanderAmt);
             controlCountdown = kControlBlockSize;
         }
         --controlCountdown;
-
-        curMix     += stepMix;
-        curOutGain += stepOutGain;
 
         for (int chIdx = 0; chIdx < activeChannels; ++chIdx)
         {
             auto& ch = channels[static_cast<size_t> (chIdx)];
             float* data = buffer.getWritePointer (chIdx);
-            const float dry = data[i];
 
-            ch.curGain         += ch.stepGain;
-            ch.curLfGain       += ch.stepLfGain;
-            ch.curHfGain       += ch.stepHfGain;
-            ch.curApCoeff      += ch.stepApCoeff;
-            ch.curDelaySamples += ch.stepDelaySamples;
+            ch.curGain += ch.stepGain;
+            float sig = data[i] * ch.curGain;
 
-            ch.lpState += lpCrossoverCoeff * (dry - ch.lpState);
-            const float lowBand  = ch.lpState;
-            const float highBand = dry - lowBand;
-            const float tilted   = (lowBand * ch.curLfGain + highBand * ch.curHfGain) * ch.curGain;
+            // Process 4 Cytomic TPT State-Variable Filter bands in series
+            for (int b = 0; b < kNumBands; ++b)
+            {
+                auto& band = ch.bands[static_cast<size_t> (b)];
+                band.curG  += band.stepG;
+                band.curK  += band.stepK;
+                band.curM0 += band.stepM0;
+                band.curM1 += band.stepM1;
+                band.curM2 += band.stepM2;
 
-            const float apOut = -ch.curApCoeff * tilted + ch.apZ1;
-            ch.apZ1 = tilted + ch.curApCoeff * apOut;
+                const float g  = band.curG;
+                const float k  = band.curK;
+                const float a1 = 1.0f / (1.0f + g * (g + k));
+                const float a2 = g * a1;
+                const float a3 = g * a2;
 
-            ch.delayBuffer[static_cast<size_t> (ch.writeIndex)] = apOut;
+                const float v3 = sig - band.ic2eq;
+                const float v1 = a1 * band.ic1eq + a2 * v3;
+                const float v2 = band.ic2eq + a2 * band.ic1eq + a3 * v3;
 
-            const float readPos = static_cast<float> (ch.writeIndex) - ch.curDelaySamples;
-            const int idx0 = static_cast<int> (std::floor (readPos));
-            const float frac = readPos - static_cast<float> (idx0);
+                band.ic1eq = 2.0f * v1 - band.ic1eq;
+                band.ic2eq = 2.0f * v2 - band.ic2eq;
 
-            const float s0 = ch.delayBuffer[static_cast<size_t> (idx0 & kDelayBufferMask)];
-            const float s1 = ch.delayBuffer[static_cast<size_t> ((idx0 + 1) & kDelayBufferMask)];
-            const float wet = s0 + frac * (s1 - s0);
+                sig = band.curM0 * sig + band.curM1 * v1 + band.curM2 * v2;
+            }
 
-            ch.writeIndex = (ch.writeIndex + 1) & kDelayBufferMask;
-
-            data[i] = (dry + curMix * (wet - dry)) * curOutGain;
+            data[i] = sig;
         }
     }
 }
