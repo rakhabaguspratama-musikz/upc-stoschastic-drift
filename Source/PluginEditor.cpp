@@ -8,11 +8,11 @@ UPCStochasticDriftEditor::UPCStochasticDriftEditor (UPCStochasticDriftProcessor&
     getLookAndFeel().setColour (juce::Slider::textBoxOutlineColourId,      juce::Colours::transparentBlack);
     getLookAndFeel().setColour (juce::Slider::textBoxBackgroundColourId,   juce::Colour (0xff12161c));
 
-    setupKnob (currentKnob,   "current",   "CURRENT",   juce::Colour (0xff38bdf8));
-    setupKnob (toleranceKnob, "tolerance", "TOLERANCE", juce::Colour (0xff34d399));
-    setupKnob (speedKnob,     "speed",     "SPEED",     juce::Colour (0xff60a5fa));
-    setupKnob (wanderKnob,    "wander",    "WANDER",    juce::Colour (0xffa78bfa));
-    setupKnob (seedKnob,      "seed",      "SEED",      juce::Colour (0xfffbbf24));
+    setupKnob (currentKnob, "current", "CURRENT", juce::Colour (0xff38bdf8));
+    setupKnob (driftKnob,   "drift",   "DRIFT",   juce::Colour (0xff34d399));
+    setupKnob (leanKnob,    "lean",    "LEAN",    juce::Colour (0xffa78bfa));
+    setupKnob (speedKnob,   "speed",   "SPEED",   juce::Colour (0xff60a5fa));
+    setupKnob (trimKnob,    "trim",    "OUTPUT",  juce::Colour (0xfffbbf24));
 
     setSize (500, 210);
 }
@@ -52,7 +52,7 @@ void UPCStochasticDriftEditor::paint (juce::Graphics& g)
 
     g.setColour (juce::Colour (0xff7d8590));
     g.setFont (juce::FontOptions (11.5f, juce::Font::plain));
-    g.drawText ("UP-C STUDIOS // DUAL-MONO CURRENT & TOLERANCE", 210, 0, getWidth() - 226, 42,
+    g.drawText ("UP-C STUDIOS // DUAL-MONO CURRENT, DRIFT & LEAN", 210, 0, getWidth() - 226, 42,
                 juce::Justification::centredRight);
 }
 
@@ -69,8 +69,8 @@ void UPCStochasticDriftEditor::resized()
     };
 
     layoutColumn (currentKnob);
-    layoutColumn (toleranceKnob);
+    layoutColumn (driftKnob);
+    layoutColumn (leanKnob);
     layoutColumn (speedKnob);
-    layoutColumn (wanderKnob);
-    layoutColumn (seedKnob);
+    layoutColumn (trimKnob);
 }
