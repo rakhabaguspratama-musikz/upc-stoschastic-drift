@@ -1,0 +1,22 @@
+name: Build VST3 Plugin
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure CMake
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Compile Plugin
+        run: cmake --build build --config Release --parallel
+      - name: Upload VST3 Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: UP-C-Stochastic-Drift-${{ matrix.os }}
+          path: build/UPCStochasticDrift_artefacts/Release/VST3
