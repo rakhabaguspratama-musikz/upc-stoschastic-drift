@@ -26,10 +26,10 @@ private:
     UPCStochasticDriftProcessor& audioProcessor;
 
     KnobControl currentKnob;
-    KnobControl toleranceKnob;
+    KnobControl driftKnob;
+    KnobControl leanKnob;
     KnobControl speedKnob;
-    KnobControl wanderKnob;
-    KnobControl seedKnob;
+    KnobControl trimKnob;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (UPCStochasticDriftEditor)
 };
