@@ -3,7 +3,6 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <array>
 #include <cstdint>
-#include <vector>
 
 class UPCStochasticDriftProcessor final : public juce::AudioProcessor
 {
@@ -38,47 +37,57 @@ public:
     juce::AudioProcessorValueTreeState apvts;
 
 private:
-    struct ChannelState
+    static constexpr int kNumBands = 4;
+    static constexpr int kControlBlockSize = 32;
+
+    // Cytomic Topology-Preserving Transform (TPT) State-Variable Filter band
+    struct TptSvfBand
     {
-        float ouGain = 0.0f;
-        float ouTilt = 0.0f;
-        float ouTime = 0.0f;
+        float ic1eq = 0.0f;
+        float ic2eq = 0.0f;
 
-        float curGain = 1.0f, stepGain = 0.0f;
-        float curLfGain = 1.0f, stepLfGain = 0.0f;
-        float curHfGain = 1.0f, stepHfGain = 0.0f;
-        float curApCoeff = 0.35f, stepApCoeff = 0.0f;
-        float curDelaySamples = 12.0f, stepDelaySamples = 0.0f;
-
-        float lpState = 0.0f;
-        float apZ1 = 0.0f;
-
-        std::vector<float> delayBuffer;
-        int writeIndex = 0;
+        float curG = 0.01f, stepG = 0.0f;
+        float curK = 1.414f, stepK = 0.0f;
+        float curM0 = 1.0f, stepM0 = 0.0f;
+        float curM1 = 0.0f, stepM1 = 0.0f;
+        float curM2 = 0.0f, stepM2 = 0.0f;
     };
 
-    static constexpr int kControlBlockSize = 32;
-    static constexpr int kDelayBufferSize = 256;
-    static constexpr int kDelayBufferMask = kDelayBufferSize - 1;
+    struct ChannelState
+    {
+        // Deterministic static component tolerances (populated from Analog Channel Seed)
+        float staticGainDb = 0.0f;
+        std::array<float, kNumBands> staticBandDb {};
+        std::array<float, kNumBands> staticFreqOffset {};
 
+        // Ornstein-Uhlenbeck random walk states
+        float ouGain = 0.0f;
+        std::array<float, kNumBands> ouBandDb {};
+        std::array<float, kNumBands> ouBandFreq {};
+
+        // Slewed broadband gain
+        float curGain = 1.0f, stepGain = 0.0f;
+
+        // 4-band State-Variable Filter chain
+        std::array<TptSvfBand, kNumBands> bands;
+    };
+
+    void reseedChannelTolerances (int seedValue);
     float nextGaussianApprox();
-    void updateControlBlock (float currentAmt, float rateHz, float spreadAmt, float mixAmt, float outTrimDb);
+    void updateControlBlock (float currentAmt, float toleranceAmt, float speedHz, float wanderAmt);
 
     double currentSampleRate = 44100.0;
-    float lpCrossoverCoeff = 0.15f;
     int controlCountdown = 0;
-
-    float curMix = 1.0f, stepMix = 0.0f;
-    float curOutGain = 1.0f, stepOutGain = 0.0f;
-
+    int lastSeed = -1;
     uint32_t rngState = 0x12345678u;
+
     std::array<ChannelState, 2> channels;
 
-    std::atomic<float>* currentParam = nullptr;
-    std::atomic<float>* rateParam    = nullptr;
-    std::atomic<float>* spreadParam  = nullptr;
-    std::atomic<float>* mixParam     = nullptr;
-    std::atomic<float>* trimParam    = nullptr;
+    std::atomic<float>* currentParam   = nullptr;
+    std::atomic<float>* toleranceParam = nullptr;
+    std::atomic<float>* speedParam     = nullptr;
+    std::atomic<float>* wanderParam    = nullptr;
+    std::atomic<float>* seedParam      = nullptr;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (UPCStochasticDriftProcessor)
 };
